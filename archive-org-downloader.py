@@ -166,16 +166,19 @@ def download_one_image(session, link, i, directory, book_id, pages):
 	}
 	retry = True
 	response = None
+	attempt = 0
 	while retry:
 		try:
 			response = session.get(link, headers=headers)
 			if response.status_code == 403:
 				session = loan(session, book_id, verbose=False)
-				raise Exception("Borrow again")
 			elif response.status_code == 200:
 				retry = False
 		except:
-			time.sleep(1)	# Wait 1 second before retrying
+			pass
+		if retry:
+			time.sleep(min(2 ** attempt, 8))
+			attempt += 1
 
 	image = image_name(pages, i, directory)
 
