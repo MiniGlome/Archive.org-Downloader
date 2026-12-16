@@ -15,6 +15,9 @@ import hashlib
 from Crypto.Cipher import AES
 from Crypto.Util import Counter
 
+REQUEST_TIMEOUT = (10, 60)  # (connect, read) seconds applied to every HTTP request
+MAX_ATTEMPTS = 5            # number of tries per page before giving up
+
 def display_error(response, message):
 	print(message)
 	print(response)
@@ -22,9 +25,9 @@ def display_error(response, message):
 	exit()
 
 def get_book_infos(session, url, allow_print_disabled=False):
-	r = session.get(url).text
+	r = session.get(url, timeout=REQUEST_TIMEOUT).text
 	infos_url = "https:" + r.split('"url":"')[1].split('"')[0].replace("\\u0026", "&")
-	response = session.get(infos_url)
+	response = session.get(infos_url, timeout=REQUEST_TIMEOUT)
 	data = response.json()['data']
 	is_print_disabled_only = data.get('lendingInfo', {}).get('isPrintDisabledOnly', False)
 	if is_print_disabled_only:
@@ -50,7 +53,7 @@ def get_book_infos(session, url, allow_print_disabled=False):
 
 def login(email, password):
 	session = requests.Session()
-	response = session.get("https://archive.org/services/csrf-token")
+	response = session.get("https://archive.org/services/csrf-token", timeout=REQUEST_TIMEOUT)
 	login_data = response.json()
 	if not login_data['success']:
 		display_error(response, "[-] Error while getting login token:")
@@ -60,7 +63,7 @@ def login(email, password):
 	headers = {"Content-Type": "application/x-www-form-urlencoded", "X-Csrf-Token": login_token}
 	data = {"username":email, "password":password, "t": login_token}
 	
-	response = session.post("https://archive.org/services/account/login/", headers=headers, data=json.dumps(data))
+	response = session.post("https://archive.org/services/account/login/", headers=headers, data=json.dumps(data), timeout=REQUEST_TIMEOUT)
 	try:
 		response_json = response.json()
 	except:
@@ -75,39 +78,46 @@ def login(email, password):
 		print("[+] Successful login")
 		return session
 
-def loan(session, book_id, verbose=True):
+def loan(session, book_id, verbose=True, exit_on_error=True):
 	data = {
 		"action": "browse_book",
 		"identifier": book_id
 	}
-	response = session.post("https://archive.org/services/loans/loan/", data=data)
+	response = session.post("https://archive.org/services/loans/loan/", data=data, timeout=REQUEST_TIMEOUT)
 
 	if response.status_code == 400 :
 		try:
-			if response.json()["error"] == "This book is not available to borrow at this time. Please try again later.":
-				print("This book doesn't need to be borrowed")
-				return session
-			else :
-				display_error(response, "Something went wrong when trying to borrow the book.")
+			error = response.json()["error"]
 		except: # The response is not in JSON format
-			display_error(response, "The book cannot be borrowed")
+			error = None
+		if error == "This book is not available to borrow at this time. Please try again later.":
+			if verbose:
+				print("This book doesn't need to be borrowed")
+			return session
+		message = "The book cannot be borrowed" if error is None else "Something went wrong when trying to borrow the book."
+		if exit_on_error:
+			display_error(response, message)
+		raise RuntimeError(f"{message} (HTTP {response.status_code})")
 
 	data['action'] = "create_token"
-	response = session.post("https://archive.org/services/loans/loan/", data=data)
+	response = session.post("https://archive.org/services/loans/loan/", data=data, timeout=REQUEST_TIMEOUT)
 
 	if "token" in response.text:
 		if verbose:
 			print("[+] Successful loan")
 		return session
 	else:
-		display_error(response, "Something went wrong when trying to borrow the book, maybe you can't borrow this book.")
+		message = "Something went wrong when trying to borrow the book, maybe you can't borrow this book."
+		if exit_on_error:
+			display_error(response, message)
+		raise RuntimeError(f"{message} (HTTP {response.status_code})")
 
 def return_loan(session, book_id):
 	data = {
 		"action": "return_loan",
 		"identifier": book_id
 	}
-	response = session.post("https://archive.org/services/loans/loan/", data=data)
+	response = session.post("https://archive.org/services/loans/loan/", data=data, timeout=REQUEST_TIMEOUT)
 	if response.status_code == 200 and response.json()["success"]:
 		print("[+] Book returned")
 	else:
@@ -164,21 +174,34 @@ def download_one_image(session, link, i, directory, book_id, pages):
 		"Sec-Fetch-Mode": "no-cors",
 		"Sec-Fetch-Dest": "image",
 	}
-	retry = True
 	response = None
-	attempt = 0
-	while retry:
+	last_error = "no response received"
+	for attempt in range(MAX_ATTEMPTS):
 		try:
-			response = session.get(link, headers=headers)
+			response = session.get(link, headers=headers, timeout=REQUEST_TIMEOUT)
+		except requests.RequestException as e:
+			response = None
+			last_error = f"{type(e).__name__}: {e}"
+		else:
+			if response.status_code == 200:
+				break
+			last_error = f"HTTP {response.status_code}"
 			if response.status_code == 403:
-				session = loan(session, book_id, verbose=False)
-			elif response.status_code == 200:
-				retry = False
-		except:
-			pass
-		if retry:
-			time.sleep(min(2 ** attempt, 8))
-			attempt += 1
+				# The loan expired or was revoked: borrow again and retry.
+				# exit_on_error=False so a failure here raises instead of
+				# killing this worker thread from inside a thread pool.
+				session = loan(session, book_id, verbose=False, exit_on_error=False)
+		if attempt < MAX_ATTEMPTS - 1:
+			delay = min(2 ** attempt, 30)
+			if response is not None and response.status_code == 429:
+				# Honor the server's rate-limit hint (capped so we can't hang)
+				try:
+					delay = max(delay, min(int(response.headers["Retry-After"]), 60))
+				except (KeyError, TypeError, ValueError):
+					pass
+			time.sleep(delay)
+	else:
+		raise RuntimeError(f"Page {i} could not be downloaded after {MAX_ATTEMPTS} attempts (last error: {last_error})")
 
 	image = image_name(pages, i, directory)
 
@@ -201,14 +224,22 @@ def download(session, n_threads, directory, links, scale, book_id):
 	links = [f"{link}&rotate=0&scale={scale}" for link in links]
 	pages = len(links)
 
-	tasks = []
+	failed = {}
 	with futures.ThreadPoolExecutor(max_workers=n_threads) as executor:
-		for link in links:
-			i = links.index(link)
-			tasks.append(executor.submit(download_one_image, session=session, link=link, i=i, directory=directory, book_id=book_id, pages=pages))
+		tasks = {
+			executor.submit(download_one_image, session=session, link=link, i=i, directory=directory, book_id=book_id, pages=pages): i
+			for i, link in enumerate(links)
+		}
 		for task in tqdm(futures.as_completed(tasks), total=len(tasks)):
-			pass
-	
+			try:
+				task.result()
+			except Exception as e:
+				failed[tasks[task]] = str(e)
+
+	if failed:
+		details = "; ".join(f"page {i}: {err}" for i, err in sorted(failed.items()))
+		raise RuntimeError(f"{len(failed)} of {pages} page(s) could not be downloaded -- {details}")
+
 	images = [image_name(pages, i, directory) for i in range(len(links))]
 	return images
 
@@ -300,7 +331,13 @@ if __name__ == "__main__":
 			with open(f"{directory}/metadata.json",'w') as f:
 				json.dump(metadata,f)
 
-		images = download(session, n_threads, directory, links, scale, book_id)
+		try:
+			images = download(session, n_threads, directory, links, scale, book_id)
+		except RuntimeError as e:
+			print(f"[-] Failed to download this book: {e}")
+			print(f"[-] Partial files left in \"{directory}\", moving on to the next book")
+			return_loan(session, book_id)
+			continue
 
 		if not args.jpg: # Create pdf with images and remove the images folder
 			import img2pdf
